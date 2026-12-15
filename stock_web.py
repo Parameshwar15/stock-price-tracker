@@ -1,5 +1,6 @@
 import streamlit as st
 import yfinance as yf
+import pandas as pd
 import plotly.graph_objects as go
 from datetime import date, timedelta
 
@@ -11,7 +12,9 @@ st.caption("Enter a stock symbol and date range to view prices, moving average, 
 
 @st.cache_data(ttl=3600)
 def load_data(symbol, start, end):
-    df = yf.Ticker(symbol).history(start=start, end=end, auto_adjust=False)
+    # yfinance treats 'end' as exclusive, so add one day to include the selected end date
+    end_exclusive = (pd.Timestamp(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    df = yf.Ticker(symbol).history(start=start, end=end_exclusive, auto_adjust=False)
     if df.empty:
         return df
     df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
@@ -19,6 +22,19 @@ def load_data(symbol, start, end):
     df.index = df.index.tz_localize(None)
     df.index.name = "Date"
     return df
+
+
+@st.cache_data(ttl=3600)
+def load_52_week(symbol):
+    # Always the last 12 months, independent of the selected date range
+    df = yf.Ticker(symbol).history(period="1y", auto_adjust=False)
+    if df.empty:
+        return None
+    return {
+        "high": df["High"].max(),
+        "low": df["Low"].min(),
+        "as_of": df.index[-1].date(),
+    }
 
 
 # Sidebar inputs
@@ -38,18 +54,24 @@ if run or "symbol" not in st.session_state:
         with st.spinner(f"Downloading {symbol}..."):
             try:
                 df = load_data(symbol, str(start_date), str(end_date))
+                week52 = load_52_week(symbol)
             except Exception as e:
                 st.error(f"Download failed: {e}")
                 df = None
+                week52 = None
 
         if df is not None and df.empty:
             st.warning(f"No data found for {symbol} in that date range.")
         elif df is not None:
             st.session_state["symbol"] = symbol
             st.session_state["df"] = df
+            st.session_state["week52"] = week52
+            st.session_state["start"] = start_date
+            st.session_state["end"] = end_date
 
 df = st.session_state.get("df")
 shown_symbol = st.session_state.get("symbol", "")
+week52 = st.session_state.get("week52")
 
 if df is not None and not df.empty:
     latest = df["Close"].iloc[-1]
@@ -57,13 +79,29 @@ if df is not None and not df.empty:
     change = latest - previous
     change_pct = (change / previous) * 100 if previous else 0
 
+    avg_volume = df["Volume"].mean()
+    trading_days = len(df)
+    first_day = df.index[0].date()
+    last_day = df.index[-1].date()
+
     st.subheader(f"{shown_symbol}")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Latest close", f"{latest:,.2f}", f"{change:+,.2f} ({change_pct:+.2f}%)")
-    c2.metric("Period high", f"{df['High'].max():,.2f}")
-    c3.metric("Period low", f"{df['Low'].min():,.2f}")
-    c4.metric("Avg volume", f"{df['Volume'].mean():,.0f}")
+    if week52:
+        c2.metric("52-week high", f"{week52['high']:,.2f}", help=f"Highest intraday price in the 12 months to {week52['as_of']}")
+        c3.metric("52-week low", f"{week52['low']:,.2f}", help=f"Lowest intraday price in the 12 months to {week52['as_of']}")
+    else:
+        c2.metric("52-week high", "N/A")
+        c3.metric("52-week low", "N/A")
+    c4.metric("Avg daily volume", f"{avg_volume:,.0f}", help=f"Average of {trading_days} trading days, {first_day} to {last_day}")
+
+    with st.expander("Check the average volume calculation"):
+        total_volume = df["Volume"].sum()
+        st.write(f"**Selected range:** {st.session_state['start']} to {st.session_state['end']}")
+        st.write(f"**Trading days with data:** {trading_days} (first: {first_day}, last: {last_day})")
+        st.write(f"**Total volume:** {total_volume:,.0f}")
+        st.write(f"**Average:** total ÷ days = {total_volume:,.0f} ÷ {trading_days} = {total_volume / trading_days:,.0f}")
 
     tab_chart, tab_data = st.tabs(["📊 Chart", "🧾 Data table"])
 
